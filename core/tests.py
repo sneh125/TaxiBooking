@@ -582,3 +582,73 @@ class UserLoginAndDashboardTests(TestCase):
         self.assertRedirects(logout_res, self.login_url)
         self.assertIsNone(self.client.session.get('passenger_user_id'))
         self.assertContains(logout_res, 'You have been signed out successfully.')
+
+
+class UserForgotPasswordOTPTests(TestCase):
+    """Tests for Passenger User Forgot Password, random OTP, console email, and Password Reset."""
+
+    def setUp(self):
+        self.forgot_url = reverse('core:user_forgot_password')
+        self.verify_url = reverse('core:user_verify_otp')
+        self.reset_url = reverse('core:user_reset_password')
+        self.login_url = reverse('core:user_login')
+
+        self.passenger = PassengerUser.objects.create(
+            name='Kavita Patel',
+            email='kavita@example.com',
+            mobile='9876543219',
+            password='OldUserPass123!',
+        )
+
+    def test_user_forgot_password_renders_email_field(self):
+        response = self.client.get(self.forgot_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'core/user_forgot_password.html')
+        self.assertContains(response, 'name="email"')
+
+    def test_unknown_user_email_shows_error_and_sends_no_email(self):
+        response = self.client.post(self.forgot_url, {'email': 'missing@example.com'})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'No registered user account was found with this email.')
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_full_user_otp_password_reset_flow(self):
+        response = self.client.post(
+            self.forgot_url,
+            {'email': 'kavita@example.com'},
+            follow=True,
+        )
+        self.assertRedirects(response, self.verify_url)
+        self.assertEqual(len(mail.outbox), 1)
+
+        otp = self.client.session.get('user_reset_otp')
+        self.assertIsNotNone(otp)
+        self.assertEqual(len(otp), 6)
+        self.assertTrue(otp.isdigit())
+        self.assertIn(otp, mail.outbox[0].body)
+
+        bad_otp_res = self.client.post(self.verify_url, {'otp': '000000' if otp != '000000' else '111111'})
+        self.assertEqual(bad_otp_res.status_code, 200)
+        self.assertContains(bad_otp_res, 'Invalid OTP.')
+
+        good_otp_res = self.client.post(self.verify_url, {'otp': otp}, follow=True)
+        self.assertRedirects(good_otp_res, self.reset_url)
+
+        reset_res = self.client.post(
+            self.reset_url,
+            {
+                'new_password': 'NewUserPass456!',
+                'confirm_password': 'NewUserPass456!',
+            },
+            follow=True,
+        )
+        self.assertRedirects(reset_res, self.login_url)
+        self.assertContains(reset_res, 'Password reset successful.')
+        self.assertIsNone(self.client.session.get('user_reset_otp'))
+
+        login_res = self.client.post(
+            self.login_url,
+            {'email': 'kavita@example.com', 'password': 'NewUserPass456!'},
+            follow=True,
+        )
+        self.assertRedirects(login_res, reverse('core:user_dashboard'))

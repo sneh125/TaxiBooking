@@ -1,0 +1,58 @@
+{% extends 'core/base_auth.html' %}
+
+{% block title %}Verify User OTP | Taxi Booking System{% endblock %}
+
+{% block brand_heading %}Verify Your One-Time Password{% endblock %}
+{% block brand_description %}Check the Django server console output for the 6-digit OTP sent to {{ reset_email|default:"your email" }}.{% endblock %}
+{% block brand_highlights %}
+<div class="d-flex align-items-center gap-2">
+    <i class="bi bi-terminal text-warning"></i>
+    <span>Delivered via Console Email Backend</span>
+</div>
+<div class="d-flex align-items-center gap-2">
+    <i class="bi bi-shield-check text-warning"></i>
+    <span>Server-Side Session Verification</span>
+</div>
+{% endblock %}
+
+{% block card_content %}
+<header class="mb-4">
+    <span class="tb-pill mb-2"><i class="bi bi-patch-check"></i> Step 2 of 3</span>
+    <h2 class="h4 fw-bold mb-1">Enter OTP</h2>
+    <p class="text-muted small mb-0">Enter the 6-digit OTP sent to <strong>{{ reset_email }}</strong>.</p>
+</header>
+
+{% if messages %}
+    <div class="mb-3" role="status" aria-live="polite">
+        {% for message in messages %}
+            <div class="alert alert-{% if 'error' in message.tags %}danger{% else %}{{ message.tags|default:'info' }}{% endif %} d-flex align-items-center gap-2 py-2 px-3 small mb-2">
+                <i class="bi {% if 'error' in message.tags %}bi-exclamation-circle-fill{% else %}bi-check-circle-fill{% endif %}"></i>
+                <span>{{ message }}</span>
+            </div>
+        {% endfor %}
+    </div>
+{% endif %}
+
+<form method="post" action="{% url 'core:user_verify_otp' %}" novalidate>
+    {% csrf_token %}
+    <div class="mb-4 {% if form.otp.errors %}has-error{% endif %}">
+        <label for="{{ form.otp.id_for_label }}" class="form-label fw-semibold small">{{ form.otp.label }}</label>
+        <div class="tb-input-group">
+            <i class="bi bi-shield-lock tb-input-icon" aria-hidden="true"></i>
+            {{ form.otp }}
+        </div>
+        <div class="tb-field-error" role="alert">
+            {% if form.otp.errors %}{{ form.otp.errors.0 }}{% endif %}
+        </div>
+    </div>
+
+    <button type="submit" class="btn btn-taxi w-100 py-2 d-flex align-items-center justify-content-center gap-2">
+        <span>Verify OTP</span>
+        <i class="bi bi-arrow-right"></i>
+    </button>
+</form>
+
+<footer class="mt-4 pt-3 border-top text-center small text-muted">
+    <p class="mb-0"><a href="{% url 'core:user_forgot_password' %}" class="tb-auth-link">Resend / Request New OTP</a></p>
+</footer>
+{% endblock %}

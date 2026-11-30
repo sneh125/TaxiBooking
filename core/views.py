@@ -20,8 +20,11 @@ from .forms import (
     AdminVerifyOTPForm,
     DriverForm,
     PassengerUserForm,
+    UserForgotPasswordForm,
     UserLoginForm,
     UserRegistrationForm,
+    UserResetPasswordForm,
+    UserVerifyOTPForm,
 )
 from .models import AdminProfile
 from driver.models import Driver
@@ -529,3 +532,113 @@ def admin_reset_password(request):
         return redirect('core:admin_login')
 
     return render(request, 'core/reset_password.html', {'form': form})
+
+
+def _clear_user_reset_session(request):
+    """Remove passenger password reset OTP state from the session."""
+    for key in (
+        'user_reset_otp',
+        'user_reset_email',
+        'user_reset_id',
+        'user_reset_otp_created_at',
+        'user_reset_verified',
+    ):
+        request.session.pop(key, None)
+
+
+@never_cache
+def user_forgot_password(request):
+    """Accept passenger email, generate 6-digit OTP via random, and send via console email."""
+    form = UserForgotPasswordForm(request.POST if request.method == 'POST' else None)
+
+    if request.method == 'POST' and form.is_valid():
+        email = form.cleaned_data['email']
+        passenger = PassengerUser.objects.filter(email__iexact=email).first()
+
+        if passenger is None:
+            form.add_error('email', 'No registered user account was found with this email.')
+        else:
+            otp = str(random.randint(100000, 999999))
+            request.session['user_reset_otp'] = otp
+            request.session['user_reset_email'] = email
+            request.session['user_reset_id'] = passenger.pk
+            request.session['user_reset_otp_created_at'] = time.time()
+            request.session['user_reset_verified'] = False
+
+            send_mail(
+                subject='Taxi Booking System - User Password Reset OTP',
+                message=(
+                    f'Hello {passenger.name},\n\n'
+                    f'Your 6-digit OTP for resetting your Taxi Booking System password is: {otp}\n\n'
+                    f'This OTP is valid for 10 minutes. If you did not request this, please ignore this email.'
+                ),
+                from_email='noreply@taxibooking.local',
+                recipient_list=[email],
+                fail_silently=False,
+            )
+            messages.success(request, f'A 6-digit OTP has been sent to {email} (check console output).')
+            return redirect('core:user_verify_otp')
+
+    return render(request, 'core/user_forgot_password.html', {'form': form})
+
+
+@never_cache
+def user_verify_otp(request):
+    """Verify the 6-digit OTP stored in the passenger reset session."""
+    session_otp = request.session.get('user_reset_otp')
+    reset_user_id = request.session.get('user_reset_id')
+    created_at = request.session.get('user_reset_otp_created_at')
+
+    if not session_otp or not reset_user_id or not created_at:
+        messages.error(request, 'Please request a password reset OTP first.')
+        return redirect('core:user_forgot_password')
+
+    if time.time() - float(created_at) > OTP_EXPIRY_SECONDS:
+        _clear_user_reset_session(request)
+        messages.error(request, 'Your OTP has expired. Please request a new one.')
+        return redirect('core:user_forgot_password')
+
+    form = UserVerifyOTPForm(request.POST if request.method == 'POST' else None)
+
+    if request.method == 'POST' and form.is_valid():
+        entered_otp = form.cleaned_data['otp']
+        if entered_otp != session_otp:
+            form.add_error('otp', 'Invalid OTP. Please check the console email and try again.')
+        else:
+            request.session['user_reset_verified'] = True
+            messages.success(request, 'OTP verified. You can now set a new password.')
+            return redirect('core:user_reset_password')
+
+    return render(
+        request,
+        'core/user_verify_otp.html',
+        {'form': form, 'reset_email': request.session.get('user_reset_email', '')},
+    )
+
+
+@never_cache
+def user_reset_password(request):
+    """Allow setting a new passenger password after OTP verification."""
+    reset_verified = request.session.get('user_reset_verified')
+    reset_user_id = request.session.get('user_reset_id')
+
+    if not reset_verified or not reset_user_id:
+        messages.error(request, 'Please verify your OTP before resetting your password.')
+        return redirect('core:user_forgot_password')
+
+    passenger = PassengerUser.objects.filter(pk=reset_user_id).first()
+    if passenger is None:
+        _clear_user_reset_session(request)
+        messages.error(request, 'User account not found. Please start again.')
+        return redirect('core:user_forgot_password')
+
+    form = UserResetPasswordForm(request.POST if request.method == 'POST' else None)
+
+    if request.method == 'POST' and form.is_valid():
+        passenger.password = form.cleaned_data['new_password']
+        passenger.save()
+        _clear_user_reset_session(request)
+        messages.success(request, 'Password reset successful. Please sign in with your new password.')
+        return redirect('core:user_login')
+
+    return render(request, 'core/user_reset_password.html', {'form': form})
