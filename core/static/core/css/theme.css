@@ -540,6 +540,150 @@ h1, h2, h3, h4, .display-6 {
     box-shadow: var(--tb-shadow-md);
 }
 
+/* 3-Step Progress Indicator */
+.tb-stepper {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.5rem;
+    margin-bottom: 1.35rem;
+}
+
+.tb-step {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 0.35rem;
+    position: relative;
+}
+
+.tb-step-dot {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    font-size: 0.78rem;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background-color: #e2e8f0;
+    color: var(--tb-muted);
+    border: 2px solid transparent;
+}
+
+.tb-step.active .tb-step-dot {
+    background-color: var(--tb-yellow);
+    color: var(--tb-dark);
+    box-shadow: 0 4px 12px rgba(255, 193, 7, 0.35);
+}
+
+.tb-step.done .tb-step-dot {
+    background-color: #16a34a;
+    color: #ffffff;
+}
+
+.tb-step-label {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--tb-muted);
+}
+
+.tb-step.active .tb-step-label,
+.tb-step.done .tb-step-label {
+    color: var(--tb-dark);
+}
+
+/* 6-Box OTP Input Grid */
+.tb-otp-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 0.5rem;
+}
+
+.tb-otp-box {
+    height: 50px;
+    text-align: center;
+    font-size: 1.25rem;
+    font-weight: 700;
+    border-radius: 10px;
+    border: 1.5px solid #d1d5db;
+    background-color: #f8fafc;
+    color: var(--tb-dark);
+    transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+.tb-otp-box:focus {
+    outline: none;
+    background-color: #ffffff;
+    border-color: var(--tb-yellow);
+    box-shadow: 0 0 0 0.22rem rgba(255, 193, 7, 0.25);
+}
+
+.has-error .tb-otp-box {
+    border-color: #dc3545;
+}
+
+.tb-countdown-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.25rem 0.65rem;
+    border-radius: 999px;
+    background-color: var(--tb-yellow-soft);
+    color: #855c00;
+    font-size: 0.78rem;
+    font-weight: 700;
+}
+
+.tb-countdown-badge.expired {
+    background-color: #fee2e2;
+    color: #b91c1c;
+}
+
+/* Password Strength Meter & Live Rules Checklist */
+.tb-strength-bar {
+    height: 6px;
+    background-color: #e2e8f0;
+    border-radius: 999px;
+    overflow: hidden;
+}
+
+.tb-strength-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    transition: width 0.2s ease, background-color 0.2s ease;
+}
+
+.tb-rules-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.3rem 0.65rem;
+    margin-top: 0.55rem;
+}
+
+.tb-rule-item {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.75rem;
+    color: var(--tb-muted);
+}
+
+.tb-rule-item.valid {
+    color: #15803d;
+    font-weight: 600;
+}
+
+.tb-match-indicator {
+    font-size: 0.78rem;
+    font-weight: 600;
+    margin-top: 0.35rem;
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 991.98px) {
     .tb-auth-shell {
@@ -566,5 +710,14 @@ h1, h2, h3, h4, .display-6 {
 
     .tb-topbar {
         padding: 0 1rem;
+    }
+
+    .tb-otp-box {
+        height: 44px;
+        font-size: 1.05rem;
+    }
+
+    .tb-rules-grid {
+        grid-template-columns: 1fr;
     }
 }

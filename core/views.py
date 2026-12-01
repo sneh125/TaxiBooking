@@ -1,4 +1,3 @@
-import random
 import time
 
 from django.contrib import messages
@@ -6,7 +5,9 @@ from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.hashers import check_password
 from django.core.mail import send_mail
+from django.db import transaction
 from django.db.models import Q
+from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.cache import never_cache
@@ -19,6 +20,7 @@ from .forms import (
     AdminResetPasswordForm,
     AdminVerifyOTPForm,
     DriverForm,
+    OTPResetPasswordForm,
     PassengerUserForm,
     UserForgotPasswordForm,
     UserLoginForm,
@@ -26,7 +28,7 @@ from .forms import (
     UserResetPasswordForm,
     UserVerifyOTPForm,
 )
-from .models import AdminProfile
+from .models import AdminProfile, PasswordResetOTP
 from driver.models import Driver
 from user.models import User as PassengerUser
 
@@ -411,6 +413,25 @@ def admin_logout(request):
 
 
 OTP_EXPIRY_SECONDS = 600  # 10 minutes
+OTP_RESEND_COOLDOWN_SECONDS = 45  # 45 seconds
+
+
+def _mask_email(email):
+    """Mask an email address like rahul@gmail.com -> ra***@gmail.com."""
+    if not email or '@' not in email:
+        return email or ''
+    local, domain = email.split('@', 1)
+    visible = local[:2] if len(local) > 2 else local[:1]
+    return f'{visible}***@{domain}'
+
+
+def _get_resend_cooldown(request, user_type):
+    """Return remaining cooldown seconds before a user can resend an OTP."""
+    last_sent = request.session.get(f'otp_resend_at_{user_type}')
+    if not last_sent:
+        return 0
+    elapsed = int(time.time() - float(last_sent))
+    return max(0, OTP_RESEND_COOLDOWN_SECONDS - elapsed)
 
 
 def _find_admin_by_email(email):
@@ -427,15 +448,69 @@ def _find_admin_by_email(email):
     return None
 
 
+def _find_account_by_type(email, user_type):
+    """Look up the account model instance and display name for admin/passenger/driver."""
+    if user_type == 'admin':
+        admin_user = _find_admin_by_email(email)
+        return (admin_user, admin_user.username) if admin_user else (None, '')
+    if user_type == 'passenger':
+        passenger = PassengerUser.objects.filter(email__iexact=email).first()
+        return (passenger, passenger.name) if passenger else (None, '')
+    if user_type == 'driver':
+        driver = Driver.objects.filter(email__iexact=email).first()
+        return (driver, driver.name) if driver else (None, '')
+    return None, ''
+
+
+def _login_route_for_type(user_type):
+    return {
+        'admin': 'core:admin_login',
+        'passenger': 'core:user_login',
+        'driver': 'core:admin_login',
+    }[user_type]
+
+
+def _forgot_route_for_type(user_type):
+    return {
+        'admin': 'core:admin_forgot_password',
+        'passenger': 'core:user_forgot_password',
+        'driver': 'core:admin_forgot_password',
+    }[user_type]
+
+
+def _send_otp_email(email, display_name, otp, user_type):
+    """Send the 6-digit OTP via Django's console email backend."""
+    role_label = user_type.title()
+    send_mail(
+        subject=f'Taxi Booking System - {role_label} Password Reset OTP',
+        message=(
+            f'Hello {display_name},\n\n'
+            f'Your 6-digit OTP for resetting your Taxi Booking System password is: {otp}\n\n'
+            f'This OTP is valid for 10 minutes. If you did not request this, please ignore this email.'
+        ),
+        from_email='noreply@taxibooking.local',
+        recipient_list=[email],
+        fail_silently=False,
+    )
+
+
 def _clear_reset_session(request):
     """Remove password reset OTP state from the session."""
-    for key in ('reset_otp', 'reset_email', 'reset_user_id', 'reset_otp_created_at', 'reset_verified'):
+    for key in (
+        'reset_otp',
+        'reset_email',
+        'reset_user_id',
+        'reset_otp_created_at',
+        'reset_verified',
+        'otp_reset_email_admin',
+        'otp_resend_at_admin',
+    ):
         request.session.pop(key, None)
 
 
 @never_cache
 def admin_forgot_password(request):
-    """Accept admin email, generate a 6-digit OTP via random, and send it via console email."""
+    """Accept admin email, generate a 6-digit OTP via secrets, and send via console email."""
     form = AdminForgotPasswordForm(request.POST if request.method == 'POST' else None)
 
     if request.method == 'POST' and form.is_valid():
@@ -445,25 +520,18 @@ def admin_forgot_password(request):
         if admin_user is None:
             form.add_error('email', 'No active administrator account was found with this email.')
         else:
-            otp = str(random.randint(100000, 999999))
+            # Store hashed OTP in DB (invalidates older unused OTPs)
+            _, otp = PasswordResetOTP.create_otp(email, 'admin')
             request.session['reset_otp'] = otp
             request.session['reset_email'] = email
             request.session['reset_user_id'] = admin_user.pk
             request.session['reset_otp_created_at'] = time.time()
             request.session['reset_verified'] = False
+            request.session['otp_reset_email_admin'] = email
+            request.session['otp_resend_at_admin'] = time.time()
 
-            send_mail(
-                subject='Taxi Booking System - Admin Password Reset OTP',
-                message=(
-                    f'Hello {admin_user.username},\n\n'
-                    f'Your 6-digit OTP for resetting your Taxi Booking System admin password is: {otp}\n\n'
-                    f'This OTP is valid for 10 minutes. If you did not request this, please ignore this email.'
-                ),
-                from_email='noreply@taxibooking.local',
-                recipient_list=[email],
-                fail_silently=False,
-            )
-            messages.success(request, f'A 6-digit OTP has been sent to {email} (check console output).')
+            _send_otp_email(email, admin_user.username, otp, 'admin')
+            messages.success(request, f'A 6-digit OTP has been sent to {_mask_email(email)} (check console output).')
             return redirect('core:admin_verify_otp')
 
     return render(request, 'core/forgot_password.html', {'form': form})
@@ -475,6 +543,7 @@ def admin_verify_otp(request):
     session_otp = request.session.get('reset_otp')
     reset_user_id = request.session.get('reset_user_id')
     created_at = request.session.get('reset_otp_created_at')
+    reset_email = request.session.get('reset_email', '')
 
     if not session_otp or not reset_user_id or not created_at:
         messages.error(request, 'Please request a password reset OTP first.')
@@ -496,10 +565,24 @@ def admin_verify_otp(request):
             messages.success(request, 'OTP verified. You can now set a new password.')
             return redirect('core:admin_reset_password')
 
+    latest_otp = PasswordResetOTP.objects.filter(
+        email__iexact=reset_email, user_type='admin', is_used=False
+    ).first()
+    expires_in = latest_otp.remaining_seconds() if latest_otp else max(
+        0, int(OTP_EXPIRY_SECONDS - (time.time() - float(created_at)))
+    )
+
     return render(
         request,
         'core/verify_otp.html',
-        {'form': form, 'reset_email': request.session.get('reset_email', '')},
+        {
+            'form': form,
+            'reset_email': reset_email,
+            'masked_email': _mask_email(reset_email),
+            'expires_in_seconds': expires_in,
+            'resend_cooldown': _get_resend_cooldown(request, 'admin'),
+            'user_type': 'admin',
+        },
     )
 
 
@@ -542,13 +625,15 @@ def _clear_user_reset_session(request):
         'user_reset_id',
         'user_reset_otp_created_at',
         'user_reset_verified',
+        'otp_reset_email_passenger',
+        'otp_resend_at_passenger',
     ):
         request.session.pop(key, None)
 
 
 @never_cache
 def user_forgot_password(request):
-    """Accept passenger email, generate 6-digit OTP via random, and send via console email."""
+    """Accept passenger email, generate 6-digit OTP via secrets, and send via console email."""
     form = UserForgotPasswordForm(request.POST if request.method == 'POST' else None)
 
     if request.method == 'POST' and form.is_valid():
@@ -558,25 +643,18 @@ def user_forgot_password(request):
         if passenger is None:
             form.add_error('email', 'No registered user account was found with this email.')
         else:
-            otp = str(random.randint(100000, 999999))
+            # Store hashed OTP in DB (invalidates older unused OTPs)
+            _, otp = PasswordResetOTP.create_otp(email, 'passenger')
             request.session['user_reset_otp'] = otp
             request.session['user_reset_email'] = email
             request.session['user_reset_id'] = passenger.pk
             request.session['user_reset_otp_created_at'] = time.time()
             request.session['user_reset_verified'] = False
+            request.session['otp_reset_email_passenger'] = email
+            request.session['otp_resend_at_passenger'] = time.time()
 
-            send_mail(
-                subject='Taxi Booking System - User Password Reset OTP',
-                message=(
-                    f'Hello {passenger.name},\n\n'
-                    f'Your 6-digit OTP for resetting your Taxi Booking System password is: {otp}\n\n'
-                    f'This OTP is valid for 10 minutes. If you did not request this, please ignore this email.'
-                ),
-                from_email='noreply@taxibooking.local',
-                recipient_list=[email],
-                fail_silently=False,
-            )
-            messages.success(request, f'A 6-digit OTP has been sent to {email} (check console output).')
+            _send_otp_email(email, passenger.name, otp, 'passenger')
+            messages.success(request, f'A 6-digit OTP has been sent to {_mask_email(email)} (check console output).')
             return redirect('core:user_verify_otp')
 
     return render(request, 'core/user_forgot_password.html', {'form': form})
@@ -588,6 +666,7 @@ def user_verify_otp(request):
     session_otp = request.session.get('user_reset_otp')
     reset_user_id = request.session.get('user_reset_id')
     created_at = request.session.get('user_reset_otp_created_at')
+    reset_email = request.session.get('user_reset_email', '')
 
     if not session_otp or not reset_user_id or not created_at:
         messages.error(request, 'Please request a password reset OTP first.')
@@ -609,10 +688,24 @@ def user_verify_otp(request):
             messages.success(request, 'OTP verified. You can now set a new password.')
             return redirect('core:user_reset_password')
 
+    latest_otp = PasswordResetOTP.objects.filter(
+        email__iexact=reset_email, user_type='passenger', is_used=False
+    ).first()
+    expires_in = latest_otp.remaining_seconds() if latest_otp else max(
+        0, int(OTP_EXPIRY_SECONDS - (time.time() - float(created_at)))
+    )
+
     return render(
         request,
         'core/user_verify_otp.html',
-        {'form': form, 'reset_email': request.session.get('user_reset_email', '')},
+        {
+            'form': form,
+            'reset_email': reset_email,
+            'masked_email': _mask_email(reset_email),
+            'expires_in_seconds': expires_in,
+            'resend_cooldown': _get_resend_cooldown(request, 'passenger'),
+            'user_type': 'passenger',
+        },
     )
 
 
@@ -642,3 +735,126 @@ def user_reset_password(request):
         return redirect('core:user_login')
 
     return render(request, 'core/user_reset_password.html', {'form': form})
+
+
+@never_cache
+def otp_password_reset(request, user_type):
+    """Verify DB-backed OTP and update user password on a single page."""
+    if user_type not in ('admin', 'passenger', 'driver'):
+        raise Http404('Invalid account type.')
+
+    fallback_session_key = 'reset_email' if user_type == 'admin' else 'user_reset_email'
+    email = (
+        request.session.get(f'otp_reset_email_{user_type}')
+        or request.session.get(fallback_session_key)
+        or request.GET.get('email', '')
+    ).strip().lower()
+
+    if not email:
+        messages.error(request, 'Please request a password reset OTP first.')
+        return redirect(_forgot_route_for_type(user_type))
+
+    account, _ = _find_account_by_type(email, user_type)
+    if account is None:
+        messages.error(request, 'Account not found. Please start again.')
+        return redirect(_forgot_route_for_type(user_type))
+
+    otp_record = PasswordResetOTP.objects.filter(
+        email__iexact=email,
+        user_type=user_type,
+    ).order_by('-created_at').first()
+
+    form = OTPResetPasswordForm(
+        request.POST if request.method == 'POST' else None,
+        user=account if user_type == 'admin' else None,
+    )
+
+    if request.method == 'POST' and form.is_valid():
+        if otp_record is None:
+            form.add_error('otp', 'OTP not found. Please request a new OTP.')
+        else:
+            is_valid_otp, error_message = otp_record.verify_otp(form.cleaned_data['otp'])
+            if not is_valid_otp:
+                form.add_error('otp', error_message)
+            else:
+                new_password = form.cleaned_data['new_password']
+                with transaction.atomic():
+                    if user_type == 'admin':
+                        account.set_password(new_password)
+                        account.save(update_fields=['password'])
+                        _clear_reset_session(request)
+                    else:
+                        # PassengerUser and Driver hash raw passwords inside save()
+                        account.password = new_password
+                        account.save()
+                        _clear_user_reset_session(request)
+                        request.session.pop(f'otp_reset_email_{user_type}', None)
+                        request.session.pop(f'otp_resend_at_{user_type}', None)
+
+                    otp_record.is_used = True
+                    otp_record.save(update_fields=['is_used'])
+
+                messages.success(request, 'Password reset successful. Please sign in with your new password.')
+                return redirect(_login_route_for_type(user_type))
+
+    expires_in = otp_record.remaining_seconds() if (otp_record and not otp_record.is_used) else 0
+    return render(
+        request,
+        'core/otp_reset_password.html',
+        {
+            'form': form,
+            'user_type': user_type,
+            'masked_email': _mask_email(email),
+            'expires_in_seconds': expires_in,
+            'resend_cooldown': _get_resend_cooldown(request, user_type),
+            'login_url_name': _login_route_for_type(user_type),
+            'forgot_url_name': _forgot_route_for_type(user_type),
+        },
+    )
+
+
+@require_POST
+@never_cache
+def otp_resend(request, user_type):
+    """Invalidate older unused OTPs, generate a fresh OTP, and email via console backend."""
+    if user_type not in ('admin', 'passenger', 'driver'):
+        raise Http404('Invalid account type.')
+
+    fallback_session_key = 'reset_email' if user_type == 'admin' else 'user_reset_email'
+    email = (
+        request.session.get(f'otp_reset_email_{user_type}')
+        or request.session.get(fallback_session_key)
+        or ''
+    ).strip().lower()
+
+    if not email:
+        messages.error(request, 'Please enter your email to request a new OTP.')
+        return redirect(_forgot_route_for_type(user_type))
+
+    account, display_name = _find_account_by_type(email, user_type)
+    if account is None:
+        messages.error(request, 'Account not found. Please start again.')
+        return redirect(_forgot_route_for_type(user_type))
+
+    _, new_otp = PasswordResetOTP.create_otp(email, user_type)
+    request.session[f'otp_reset_email_{user_type}'] = email
+    request.session[f'otp_resend_at_{user_type}'] = time.time()
+
+    if user_type == 'admin' and request.session.get('reset_email'):
+        request.session['reset_otp'] = new_otp
+        request.session['reset_otp_created_at'] = time.time()
+    elif user_type == 'passenger' and request.session.get('user_reset_email'):
+        request.session['user_reset_otp'] = new_otp
+        request.session['user_reset_otp_created_at'] = time.time()
+
+    _send_otp_email(email, display_name, new_otp, user_type)
+    messages.success(request, f'A new 6-digit OTP has been sent to {_mask_email(email)} (check console output).')
+
+    next_url = request.POST.get('next')
+    if next_url and url_has_allowed_host_and_scheme(
+        url=next_url,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        return redirect(next_url)
+    return redirect('core:otp_password_reset', user_type=user_type)

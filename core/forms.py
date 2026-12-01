@@ -660,3 +660,81 @@ class UserResetPasswordForm(forms.Form):
                 self.add_error('new_password', exc)
 
         return cleaned_data
+
+
+class OTPResetPasswordForm(forms.Form):
+    """Combined form to verify a 6-digit OTP and set a new password."""
+
+    otp = forms.CharField(
+        label='6-Digit OTP',
+        max_length=6,
+        min_length=6,
+        strip=True,
+        error_messages={
+            'required': 'Please enter the 6-digit OTP.',
+            'min_length': 'OTP must be exactly 6 digits.',
+            'max_length': 'OTP must be exactly 6 digits.',
+        },
+        widget=forms.TextInput(
+            attrs={
+                'id': 'id_otp',
+                'class': 'form-control tb-input',
+                'placeholder': 'Enter 6-digit OTP',
+                'inputmode': 'numeric',
+                'maxlength': '6',
+                'autocomplete': 'one-time-code',
+            }
+        ),
+    )
+    new_password = forms.CharField(
+        label='New Password',
+        strip=False,
+        error_messages={'required': 'Please enter a new password.'},
+        widget=forms.PasswordInput(
+            attrs={
+                'id': 'id_otp_new_password',
+                'class': 'form-control tb-input tb-input-password',
+                'placeholder': 'Create a strong new password',
+                'autocomplete': 'new-password',
+            }
+        ),
+    )
+    confirm_password = forms.CharField(
+        label='Confirm Password',
+        strip=False,
+        error_messages={'required': 'Please confirm your new password.'},
+        widget=forms.PasswordInput(
+            attrs={
+                'id': 'id_otp_confirm_password',
+                'class': 'form-control tb-input tb-input-password',
+                'placeholder': 'Re-enter your new password',
+                'autocomplete': 'new-password',
+            }
+        ),
+    )
+
+    def __init__(self, *args, user=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.user = user
+
+    def clean_otp(self):
+        otp = self.cleaned_data['otp'].strip()
+        if not otp.isdigit() or len(otp) != 6:
+            raise ValidationError('OTP must be a valid 6-digit number.')
+        return otp
+
+    def clean(self):
+        cleaned_data = super().clean()
+        new_password = cleaned_data.get('new_password')
+        confirm_password = cleaned_data.get('confirm_password')
+
+        if new_password and confirm_password and new_password != confirm_password:
+            self.add_error('confirm_password', 'Passwords do not match.')
+
+        if new_password:
+            try:
+                validate_password(new_password, user=self.user)
+            except ValidationError as exc:
+                self.add_error('new_password', exc)
+
+        return cleaned_data

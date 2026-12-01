@@ -1,9 +1,12 @@
+from datetime import timedelta
+
 from django.contrib.auth import get_user_model
 from django.core import mail
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import timezone
 
-from .models import AdminProfile
+from .models import AdminProfile, PasswordResetOTP
 from driver.models import Driver
 from user.models import User as PassengerUser
 
@@ -652,3 +655,184 @@ class UserForgotPasswordOTPTests(TestCase):
             follow=True,
         )
         self.assertRedirects(login_res, reverse('core:user_dashboard'))
+
+
+class PasswordResetOTPTests(TestCase):
+    """Tests for DB-backed PasswordResetOTP, combined reset view, and UI requirements."""
+
+    def setUp(self):
+        self.passenger = PassengerUser.objects.create(
+            name='Rahul Desai',
+            email='rahul.desai@gmail.com',
+            mobile='9876501234',
+            password='OldPassengerPass123!',
+        )
+        self.admin_user = User.objects.create_superuser(
+            username='resetadmin',
+            email='resetadmin@gmail.com',
+            password='OldAdminPass123!',
+        )
+        self.passenger_reset_url = reverse('core:otp_password_reset', args=['passenger'])
+        self.admin_reset_url = reverse('core:otp_password_reset', args=['admin'])
+
+    def test_otp_stored_hashed_with_timestamp_and_invalidates_older_otps(self):
+        first_otp, raw_one = PasswordResetOTP.create_otp('rahul.desai@gmail.com', 'passenger')
+        self.assertIsNotNone(first_otp.created_at)
+        self.assertNotEqual(first_otp.otp_hash, raw_one)
+        self.assertAlmostEqual(
+            (first_otp.expires_at - first_otp.created_at).total_seconds(),
+            600,
+            delta=5,
+        )
+
+        second_otp, raw_two = PasswordResetOTP.create_otp('rahul.desai@gmail.com', 'passenger')
+        first_otp.refresh_from_db()
+        self.assertTrue(first_otp.is_used)
+        self.assertFalse(second_otp.is_used)
+        self.assertEqual(len(raw_two), 6)
+        self.assertTrue(raw_two.isdigit())
+
+    def test_expired_otp_rejected(self):
+        otp_obj, raw_otp = PasswordResetOTP.create_otp('rahul.desai@gmail.com', 'passenger')
+        otp_obj.expires_at = timezone.now() - timedelta(minutes=1)
+        otp_obj.save(update_fields=['expires_at'])
+
+        session = self.client.session
+        session['otp_reset_email_passenger'] = 'rahul.desai@gmail.com'
+        session.save()
+
+        res = self.client.post(
+            self.passenger_reset_url,
+            {
+                'otp': raw_otp,
+                'new_password': 'StrongNewPass123!',
+                'confirm_password': 'StrongNewPass123!',
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertContains(res, 'OTP expired')
+
+    def test_wrong_otp_rejected_and_locks_after_5_attempts(self):
+        otp_obj, raw_otp = PasswordResetOTP.create_otp('rahul.desai@gmail.com', 'passenger')
+        wrong_otp = '000000' if raw_otp != '000000' else '111111'
+
+        session = self.client.session
+        session['otp_reset_email_passenger'] = 'rahul.desai@gmail.com'
+        session.save()
+
+        for attempt_num in range(1, 5):
+            res = self.client.post(
+                self.passenger_reset_url,
+                {
+                    'otp': wrong_otp,
+                    'new_password': 'StrongNewPass123!',
+                    'confirm_password': 'StrongNewPass123!',
+                },
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertContains(res, 'Invalid OTP')
+            otp_obj.refresh_from_db()
+            self.assertEqual(otp_obj.attempts, attempt_num)
+
+        fifth_res = self.client.post(
+            self.passenger_reset_url,
+            {
+                'otp': wrong_otp,
+                'new_password': 'StrongNewPass123!',
+                'confirm_password': 'StrongNewPass123!',
+            },
+        )
+        self.assertContains(fifth_res, 'Too many attempts')
+        otp_obj.refresh_from_db()
+        self.assertTrue(otp_obj.is_used)
+
+    def test_successful_passenger_reset_and_used_otp_cannot_be_reused(self):
+        self.client.post(
+            reverse('core:user_forgot_password'),
+            {'email': 'rahul.desai@gmail.com'},
+        )
+        otp_obj = PasswordResetOTP.objects.filter(
+            email='rahul.desai@gmail.com', user_type='passenger', is_used=False
+        ).first()
+        raw_otp = self.client.session.get('user_reset_otp')
+        self.assertIsNotNone(otp_obj)
+
+        get_res = self.client.get(self.passenger_reset_url)
+        self.assertEqual(get_res.status_code, 200)
+        self.assertContains(get_res, 'ra***@gmail.com')
+        self.assertContains(get_res, 'tb-otp-box')
+
+        reset_res = self.client.post(
+            self.passenger_reset_url,
+            {
+                'otp': raw_otp,
+                'new_password': 'FreshStrongPass789!',
+                'confirm_password': 'FreshStrongPass789!',
+            },
+            follow=True,
+        )
+        self.assertRedirects(reset_res, reverse('core:user_login'))
+        self.assertContains(reset_res, 'Password reset successful.')
+
+        otp_obj.refresh_from_db()
+        self.assertTrue(otp_obj.is_used)
+
+        login_res = self.client.post(
+            reverse('core:user_login'),
+            {'email': 'rahul.desai@gmail.com', 'password': 'FreshStrongPass789!'},
+            follow=True,
+        )
+        self.assertRedirects(login_res, reverse('core:user_dashboard'))
+
+        # Reusing the already-used OTP must be rejected
+        session = self.client.session
+        session['otp_reset_email_passenger'] = 'rahul.desai@gmail.com'
+        session.save()
+        reuse_res = self.client.post(
+            self.passenger_reset_url,
+            {
+                'otp': raw_otp,
+                'new_password': 'AnotherStrongPass789!',
+                'confirm_password': 'AnotherStrongPass789!',
+            },
+        )
+        self.assertContains(reuse_res, 'OTP already used')
+
+    def test_successful_admin_reset_and_resend_otp(self):
+        otp_obj, raw_otp = PasswordResetOTP.create_otp('resetadmin@gmail.com', 'admin')
+        session = self.client.session
+        session['otp_reset_email_admin'] = 'resetadmin@gmail.com'
+        session.save()
+
+        resend_res = self.client.post(
+            reverse('core:otp_resend', args=['admin']),
+            follow=True,
+        )
+        self.assertRedirects(resend_res, self.admin_reset_url)
+        self.assertEqual(len(mail.outbox), 1)
+        otp_obj.refresh_from_db()
+        self.assertTrue(otp_obj.is_used)
+
+        # Extract 6-digit OTP from the console email body
+        import re
+        match = re.search(r'\b(\d{6})\b', mail.outbox[0].body)
+        self.assertIsNotNone(match)
+        new_raw_otp = match.group(1)
+
+        reset_res = self.client.post(
+            self.admin_reset_url,
+            {
+                'otp': new_raw_otp,
+                'new_password': 'NewAdminStrongPass999!',
+                'confirm_password': 'NewAdminStrongPass999!',
+            },
+            follow=True,
+        )
+        self.assertRedirects(reset_res, reverse('core:admin_login'))
+
+        login_res = self.client.post(
+            reverse('core:admin_login'),
+            {'username': 'resetadmin', 'password': 'NewAdminStrongPass999!'},
+            follow=True,
+        )
+        self.assertRedirects(login_res, reverse('core:admin_dashboard'))
