@@ -1,3 +1,5 @@
+import re
+
 from django import forms
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
@@ -738,3 +740,193 @@ class OTPResetPasswordForm(forms.Form):
                 self.add_error('new_password', exc)
 
         return cleaned_data
+
+
+class DriverRegistrationForm(forms.Form):
+    """Public driver registration form storing records in driver.models.Driver."""
+
+    name = forms.CharField(
+        label='Full Name',
+        max_length=120,
+        strip=True,
+        error_messages={
+            'required': 'Please enter your name.',
+            'max_length': 'Name must be 120 characters or fewer.',
+        },
+        widget=forms.TextInput(
+            attrs={
+                'id': 'id_driver_reg_name',
+                'class': 'form-control tb-input',
+                'placeholder': 'Enter your full name',
+                'autocomplete': 'name',
+                'autofocus': True,
+            }
+        ),
+    )
+    email = forms.EmailField(
+        label='Email',
+        max_length=254,
+        error_messages={
+            'required': 'Please enter your email address.',
+            'invalid': 'Please enter a valid email address.',
+        },
+        widget=forms.EmailInput(
+            attrs={
+                'id': 'id_driver_reg_email',
+                'class': 'form-control tb-input',
+                'placeholder': 'driver@example.com',
+                'autocomplete': 'email',
+            }
+        ),
+    )
+    license_number = forms.CharField(
+        label='License Number',
+        max_length=50,
+        strip=True,
+        error_messages={
+            'required': 'Please enter your driving license number.',
+        },
+        widget=forms.TextInput(
+            attrs={
+                'id': 'id_driver_reg_license',
+                'class': 'form-control tb-input',
+                'placeholder': 'e.g. GJ01-2026-001234',
+            }
+        ),
+    )
+    phone = forms.CharField(
+        label='Phone',
+        max_length=20,
+        strip=True,
+        error_messages={
+            'required': 'Please enter your phone number.',
+        },
+        widget=forms.TextInput(
+            attrs={
+                'id': 'id_driver_reg_phone',
+                'class': 'form-control tb-input',
+                'placeholder': 'Enter your mobile number',
+                'autocomplete': 'tel',
+            }
+        ),
+    )
+    password = forms.CharField(
+        label='Password',
+        strip=False,
+        error_messages={'required': 'Please enter a password.'},
+        widget=forms.PasswordInput(
+            attrs={
+                'id': 'id_driver_reg_password',
+                'class': 'form-control tb-input tb-input-password',
+                'placeholder': 'Create a strong password',
+                'autocomplete': 'new-password',
+            }
+        ),
+    )
+    confirm_password = forms.CharField(
+        label='Confirm Password',
+        strip=False,
+        error_messages={'required': 'Please confirm your password.'},
+        widget=forms.PasswordInput(
+            attrs={
+                'id': 'id_driver_reg_confirm_password',
+                'class': 'form-control tb-input tb-input-password',
+                'placeholder': 'Re-enter your password',
+                'autocomplete': 'new-password',
+            }
+        ),
+    )
+
+    def clean_name(self):
+        name = self.cleaned_data['name'].strip()
+        if len(name) < 2:
+            raise ValidationError('Name must be at least 2 characters long.')
+        return name
+
+    def clean_email(self):
+        email = self.cleaned_data['email'].strip().lower()
+        if Driver.objects.filter(email__iexact=email).exists():
+            raise ValidationError('A driver with this email address is already registered.')
+        return email
+
+    def clean_license_number(self):
+        # Remove spaces and normalize to uppercase
+        license_number = self.cleaned_data['license_number'].replace(' ', '').upper()
+        if not re.fullmatch(r'[A-Z0-9-]{8,20}', license_number):
+            raise ValidationError(
+                'License number must be 8 to 20 characters using only letters, numbers, and hyphens.'
+            )
+        if Driver.objects.filter(license_number__iexact=license_number).exists():
+            raise ValidationError('A driver with this license number is already registered.')
+        return license_number
+
+    def clean_phone(self):
+        phone = self.cleaned_data['phone'].strip().replace(' ', '').replace('-', '')
+        digits = phone[1:] if phone.startswith('+') else phone
+        if not digits.isdigit() or not (10 <= len(digits) <= 15):
+            raise ValidationError('Please enter a valid 10 to 15 digit phone number.')
+        return phone
+
+    def clean(self):
+        cleaned_data = super().clean()
+        password = cleaned_data.get('password')
+        confirm_password = cleaned_data.get('confirm_password')
+
+        if password and confirm_password and password != confirm_password:
+            self.add_error('confirm_password', 'Passwords do not match.')
+
+        if password:
+            try:
+                validate_password(password)
+            except ValidationError as exc:
+                self.add_error('password', exc)
+
+        return cleaned_data
+
+    def save(self):
+        # Driver.save() automatically hashes the raw password once
+        return Driver.objects.create(
+            name=self.cleaned_data['name'],
+            email=self.cleaned_data['email'],
+            license_number=self.cleaned_data['license_number'],
+            mobile=self.cleaned_data['phone'],
+            password=self.cleaned_data['password'],
+        )
+
+
+class DriverLoginForm(forms.Form):
+    """Driver login form authenticating against driver.models.Driver."""
+
+    email = forms.EmailField(
+        label='Email',
+        max_length=254,
+        error_messages={
+            'required': 'Please enter your email address.',
+            'invalid': 'Please enter a valid email address.',
+        },
+        widget=forms.EmailInput(
+            attrs={
+                'id': 'id_driver_login_email',
+                'class': 'form-control tb-input',
+                'placeholder': 'driver@example.com',
+                'autocomplete': 'email',
+                'autofocus': True,
+            }
+        ),
+    )
+    password = forms.CharField(
+        label='Password',
+        strip=False,
+        error_messages={'required': 'Please enter your password.'},
+        widget=forms.PasswordInput(
+            attrs={
+                'id': 'id_driver_login_password',
+                'class': 'form-control tb-input tb-input-password',
+                'placeholder': 'Enter your password',
+                'autocomplete': 'current-password',
+            }
+        ),
+    )
+
+    def clean_email(self):
+        return self.cleaned_data['email'].strip().lower()

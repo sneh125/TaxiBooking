@@ -1,4 +1,5 @@
 import time
+from functools import wraps
 
 from django.contrib import messages
 from django.contrib.auth import authenticate, get_user_model, login, logout
@@ -20,6 +21,8 @@ from .forms import (
     AdminResetPasswordForm,
     AdminVerifyOTPForm,
     DriverForm,
+    DriverLoginForm,
+    DriverRegistrationForm,
     OTPResetPasswordForm,
     PassengerUserForm,
     UserForgotPasswordForm,
@@ -858,3 +861,80 @@ def otp_resend(request, user_type):
     ):
         return redirect(next_url)
     return redirect('core:otp_password_reset', user_type=user_type)
+
+
+def _get_logged_in_driver(request):
+    """Return the logged-in Driver from session, or None."""
+    driver_id = request.session.get('driver_id')
+    if not driver_id:
+        return None
+    return Driver.objects.filter(pk=driver_id).first()
+
+
+def driver_login_required(view_func):
+    """Decorator to protect driver-only views using session['driver_id']."""
+    @wraps(view_func)
+    def _wrapped(request, *args, **kwargs):
+        driver = _get_logged_in_driver(request)
+        if driver is None:
+            request.session.pop('driver_id', None)
+            messages.error(request, 'Please sign in to access your driver dashboard.')
+            return redirect('core:driver_login')
+        request.driver = driver
+        return view_func(request, *args, **kwargs)
+
+    return _wrapped
+
+
+@never_cache
+def driver_register(request):
+    """Handle public driver registration and redirect to driver login."""
+    form = DriverRegistrationForm(request.POST if request.method == 'POST' else None)
+
+    if request.method == 'POST':
+        if form.is_valid():
+            form.save()
+            messages.success(request, 'Driver account registered successfully! Please sign in.')
+            return redirect('core:driver_login')
+        messages.error(request, 'Registration failed. Please fix the errors below.')
+
+    return render(request, 'core/driver_register.html', {'form': form})
+
+
+@never_cache
+def driver_login(request):
+    """Authenticate Driver by email + password and store driver_id in session."""
+    if _get_logged_in_driver(request) is not None:
+        return redirect('core:driver_dashboard')
+
+    form = DriverLoginForm(request.POST if request.method == 'POST' else None)
+
+    if request.method == 'POST' and form.is_valid():
+        email = form.cleaned_data['email']
+        password = form.cleaned_data['password']
+        driver = Driver.objects.filter(email__iexact=email).first()
+
+        if driver is None or not check_password(password, driver.password):
+            form.add_error(None, 'Invalid email or password.')
+        else:
+            request.session['driver_id'] = driver.pk
+            request.session.cycle_key()  # Rotate session key on login for security
+            messages.success(request, f'Welcome back, {driver.name}!')
+            return redirect('core:driver_dashboard')
+
+    return render(request, 'core/driver_login.html', {'form': form})
+
+
+@never_cache
+@driver_login_required
+def driver_dashboard(request):
+    """Render the session-protected driver dashboard."""
+    return render(request, 'core/driver_dashboard.html', {'driver': request.driver})
+
+
+@require_POST
+def driver_logout(request):
+    """Sign out the current driver and redirect to driver login."""
+    request.session.pop('driver_id', None)
+    messages.success(request, 'You have been signed out successfully.')
+    return redirect('core:driver_login')

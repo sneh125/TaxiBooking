@@ -32,5 +32,9 @@ urlpatterns = [
     path('otp-reset/<str:user_type>/resend/', views.otp_resend, name='otp_resend'),
     path('user/dashboard/', views.user_dashboard, name='user_dashboard'),
     path('user/logout/', views.user_logout, name='user_logout'),
+    path('driver/register/', views.driver_register, name='driver_register'),
+    path('driver/login/', views.driver_login, name='driver_login'),
+    path('driver/dashboard/', views.driver_dashboard, name='driver_dashboard'),
+    path('driver/logout/', views.driver_logout, name='driver_logout'),
     path('logout/', views.admin_logout, name='admin_logout'),
 ]

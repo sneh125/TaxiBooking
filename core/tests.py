@@ -836,3 +836,140 @@ class PasswordResetOTPTests(TestCase):
             follow=True,
         )
         self.assertRedirects(login_res, reverse('core:admin_dashboard'))
+
+
+class DriverAuthTests(TestCase):
+    """Tests for Driver registration, validation, session login, dashboard, and logout."""
+
+    def setUp(self):
+        self.register_url = reverse('core:driver_register')
+        self.login_url = reverse('core:driver_login')
+        self.dashboard_url = reverse('core:driver_dashboard')
+        self.logout_url = reverse('core:driver_logout')
+
+    def test_valid_driver_registration_stores_hashed_password_and_redirects_to_login(self):
+        res = self.client.post(
+            self.register_url,
+            {
+                'name': 'Mahesh Solanki',
+                'email': 'MAHESH@example.com',
+                'license_number': 'gj01 2026 9988',
+                'phone': '+91 98765-43210',
+                'password': 'DriverStrongPass123!',
+                'confirm_password': 'DriverStrongPass123!',
+            },
+            follow=True,
+        )
+        self.assertRedirects(res, self.login_url)
+        self.assertContains(res, 'Driver account registered successfully! Please sign in.')
+
+        driver = Driver.objects.get(email='mahesh@example.com')
+        self.assertEqual(driver.name, 'Mahesh Solanki')
+        self.assertEqual(driver.license_number, 'GJ0120269988')
+        self.assertEqual(driver.mobile, '+919876543210')
+        self.assertNotEqual(driver.password, 'DriverStrongPass123!')
+
+    def test_driver_registration_rejects_duplicate_email_license_invalid_phone_and_mismatch(self):
+        Driver.objects.create(
+            name='Existing Driver',
+            email='taken@example.com',
+            license_number='GJ01-2026-1111',
+            mobile='9876543210',
+            password='DriverStrongPass123!',
+        )
+
+        dup_email_res = self.client.post(
+            self.register_url,
+            {
+                'name': 'Another Driver',
+                'email': 'TAKEN@example.com',
+                'license_number': 'GJ01-2026-2222',
+                'phone': '9876500001',
+                'password': 'DriverStrongPass123!',
+                'confirm_password': 'DriverStrongPass123!',
+            },
+        )
+        self.assertContains(dup_email_res, 'A driver with this email address is already registered.')
+
+        dup_license_res = self.client.post(
+            self.register_url,
+            {
+                'name': 'Another Driver',
+                'email': 'fresh@example.com',
+                'license_number': 'gj01-2026-1111',
+                'phone': '9876500001',
+                'password': 'DriverStrongPass123!',
+                'confirm_password': 'DriverStrongPass123!',
+            },
+        )
+        self.assertContains(dup_license_res, 'A driver with this license number is already registered.')
+
+        bad_phone_res = self.client.post(
+            self.register_url,
+            {
+                'name': 'Another Driver',
+                'email': 'fresh2@example.com',
+                'license_number': 'GJ01-2026-3333',
+                'phone': '12345',
+                'password': 'DriverStrongPass123!',
+                'confirm_password': 'DriverStrongPass123!',
+            },
+        )
+        self.assertContains(bad_phone_res, 'Please enter a valid 10 to 15 digit phone number.')
+
+        mismatch_res = self.client.post(
+            self.register_url,
+            {
+                'name': 'Another Driver',
+                'email': 'fresh3@example.com',
+                'license_number': 'GJ01-2026-4444',
+                'phone': '9876500002',
+                'password': 'DriverStrongPass123!',
+                'confirm_password': 'DifferentPassword123!',
+            },
+        )
+        self.assertContains(mismatch_res, 'Passwords do not match.')
+
+    def test_driver_login_dashboard_protection_and_logout(self):
+        driver = Driver.objects.create(
+            name='Jayesh Rana',
+            email='jayesh@example.com',
+            license_number='GJ05-2026-5555',
+            mobile='9898123456',
+            password='JayeshStrongPass123!',
+        )
+
+        # Unauthenticated dashboard access redirects to driver login
+        unauth_res = self.client.get(self.dashboard_url)
+        self.assertRedirects(unauth_res, self.login_url)
+
+        # Wrong password shows generic error and creates no session
+        bad_login = self.client.post(
+            self.login_url,
+            {'email': 'jayesh@example.com', 'password': 'WrongPassword!'},
+        )
+        self.assertEqual(bad_login.status_code, 200)
+        self.assertContains(bad_login, 'Invalid email or password.')
+        self.assertIsNone(self.client.session.get('driver_id'))
+
+        # Valid login sets session and redirects to driver dashboard
+        good_login = self.client.post(
+            self.login_url,
+            {'email': 'JAYESH@example.com', 'password': 'JayeshStrongPass123!'},
+            follow=True,
+        )
+        self.assertRedirects(good_login, self.dashboard_url)
+        self.assertTemplateUsed(good_login, 'core/driver_dashboard.html')
+        self.assertContains(good_login, 'Welcome, Jayesh Rana')
+        self.assertContains(good_login, 'GJ05-2026-5555')
+        self.assertEqual(self.client.session.get('driver_id'), driver.pk)
+
+        # Already logged-in driver visiting login page redirects to dashboard
+        already_res = self.client.get(self.login_url)
+        self.assertRedirects(already_res, self.dashboard_url)
+
+        # Logout clears driver_id session and redirects to login
+        logout_res = self.client.post(self.logout_url, follow=True)
+        self.assertRedirects(logout_res, self.login_url)
+        self.assertIsNone(self.client.session.get('driver_id'))
+        self.assertContains(logout_res, 'You have been signed out successfully.')
