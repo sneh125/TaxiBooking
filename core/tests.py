@@ -960,7 +960,7 @@ class DriverAuthTests(TestCase):
         )
         self.assertRedirects(good_login, self.dashboard_url)
         self.assertTemplateUsed(good_login, 'core/driver_dashboard.html')
-        self.assertContains(good_login, 'Welcome, Jayesh Rana')
+        self.assertContains(good_login, 'Welcome back, Jayesh Rana!')
         self.assertContains(good_login, 'GJ05-2026-5555')
         self.assertEqual(self.client.session.get('driver_id'), driver.pk)
 
@@ -973,3 +973,108 @@ class DriverAuthTests(TestCase):
         self.assertRedirects(logout_res, self.login_url)
         self.assertIsNone(self.client.session.get('driver_id'))
         self.assertContains(logout_res, 'You have been signed out successfully.')
+
+
+class DriverDashboardLogoutAndForgotPasswordTests(TestCase):
+    """Tests for Driver Dashboard details, POST-only Logout, and Driver Forgot Password."""
+
+    def setUp(self):
+        self.login_url = reverse('core:driver_login')
+        self.dashboard_url = reverse('core:driver_dashboard')
+        self.logout_url = reverse('core:driver_logout')
+        self.forgot_url = reverse('core:driver_forgot_password')
+        self.verify_url = reverse('core:driver_verify_otp')
+
+        self.driver = Driver.objects.create(
+            name='Suresh Parmar',
+            email='suresh@example.com',
+            license_number='GJ03-2026-7788',
+            mobile='9876512345',
+            password='SureshStrongPass123!',
+        )
+
+    def test_dashboard_shows_profile_placeholders_and_initials_for_logged_in_driver(self):
+        session = self.client.session
+        session['driver_id'] = self.driver.pk
+        session.save()
+
+        res = self.client.get(self.dashboard_url)
+        self.assertEqual(res.status_code, 200)
+        self.assertContains(res, 'Taxi Booking System - Driver')
+        self.assertContains(res, 'Welcome back, Suresh Parmar!')
+        self.assertContains(res, 'suresh@example.com')
+        self.assertContains(res, 'GJ03-2026-7788')
+        self.assertContains(res, '9876512345')
+        self.assertContains(res, 'SP')
+        self.assertContains(res, 'Assigned Rides: 0')
+        self.assertContains(res, 'Completed Rides: 0')
+        self.assertContains(res, 'Status: Offline')
+
+    def test_dashboard_without_session_redirects_to_driver_login(self):
+        res = self.client.get(self.dashboard_url)
+        self.assertRedirects(res, self.login_url)
+
+    def test_dashboard_with_deleted_driver_session_clears_session_and_redirects(self):
+        session = self.client.session
+        session['driver_id'] = 999999
+        session.save()
+
+        res = self.client.get(self.dashboard_url, follow=True)
+        self.assertRedirects(res, self.login_url)
+        self.assertIsNone(self.client.session.get('driver_id'))
+        self.assertContains(res, 'Please sign in to access your driver dashboard.')
+
+    def test_logout_post_clears_only_driver_id_and_blocks_dashboard(self):
+        session = self.client.session
+        session['driver_id'] = self.driver.pk
+        session['passenger_user_id'] = 42
+        session.save()
+
+        res = self.client.post(self.logout_url, follow=True)
+        self.assertRedirects(res, self.login_url)
+        self.assertContains(res, 'You have been signed out successfully.')
+        self.assertIsNone(self.client.session.get('driver_id'))
+        self.assertEqual(self.client.session.get('passenger_user_id'), 42)
+
+        after_res = self.client.get(self.dashboard_url)
+        self.assertRedirects(after_res, self.login_url)
+
+    def test_logout_get_returns_405_and_keeps_session(self):
+        session = self.client.session
+        session['driver_id'] = self.driver.pk
+        session.save()
+
+        res = self.client.get(self.logout_url)
+        self.assertEqual(res.status_code, 405)
+        self.assertEqual(self.client.session.get('driver_id'), self.driver.pk)
+
+    def test_driver_forgot_password_page_loads_200(self):
+        res = self.client.get(self.forgot_url)
+        self.assertEqual(res.status_code, 200)
+        self.assertTemplateUsed(res, 'core/driver_forgot_password.html')
+        self.assertContains(res, 'Step 1 of 3')
+        self.assertContains(res, 'name="email"')
+
+    def test_driver_forgot_password_unknown_email_shows_error(self):
+        res = self.client.post(self.forgot_url, {'email': 'missingdriver@example.com'})
+        self.assertEqual(res.status_code, 200)
+        self.assertContains(res, 'No registered driver account was found with this email.')
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_driver_forgot_password_valid_email_stores_otp_sends_mail_and_redirects(self):
+        res = self.client.post(
+            self.forgot_url,
+            {'email': 'SURESH@example.com'},
+        )
+        self.assertRedirects(res, self.verify_url, fetch_redirect_response=False)
+        self.assertEqual(len(mail.outbox), 1)
+
+        otp = self.client.session.get('driver_reset_otp')
+        self.assertIsNotNone(otp)
+        self.assertEqual(len(otp), 6)
+        self.assertTrue(otp.isdigit())
+        self.assertEqual(self.client.session.get('driver_reset_email'), 'suresh@example.com')
+        self.assertEqual(self.client.session.get('driver_reset_id'), self.driver.pk)
+        self.assertIsNotNone(self.client.session.get('driver_reset_otp_created_at'))
+        self.assertFalse(self.client.session.get('driver_reset_verified'))
+        self.assertIn(otp, mail.outbox[0].body)

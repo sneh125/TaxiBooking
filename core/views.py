@@ -20,6 +20,7 @@ from .forms import (
     AdminRegistrationForm,
     AdminResetPasswordForm,
     AdminVerifyOTPForm,
+    DriverForgotPasswordForm,
     DriverForm,
     DriverLoginForm,
     DriverRegistrationForm,
@@ -469,7 +470,7 @@ def _login_route_for_type(user_type):
     return {
         'admin': 'core:admin_login',
         'passenger': 'core:user_login',
-        'driver': 'core:admin_login',
+        'driver': 'core:driver_login',
     }[user_type]
 
 
@@ -477,7 +478,7 @@ def _forgot_route_for_type(user_type):
     return {
         'admin': 'core:admin_forgot_password',
         'passenger': 'core:user_forgot_password',
-        'driver': 'core:admin_forgot_password',
+        'driver': 'core:driver_forgot_password',
     }[user_type]
 
 
@@ -929,7 +930,13 @@ def driver_login(request):
 @driver_login_required
 def driver_dashboard(request):
     """Render the session-protected driver dashboard."""
-    return render(request, 'core/driver_dashboard.html', {'driver': request.driver})
+    parts = [part[0].upper() for part in request.driver.name.split() if part][:2]
+    driver_initials = ''.join(parts) or 'DR'
+    return render(
+        request,
+        'core/driver_dashboard.html',
+        {'driver': request.driver, 'driver_initials': driver_initials},
+    )
 
 
 @require_POST
@@ -938,3 +945,60 @@ def driver_logout(request):
     request.session.pop('driver_id', None)
     messages.success(request, 'You have been signed out successfully.')
     return redirect('core:driver_login')
+
+
+def _clear_driver_reset_session(request):
+    """Remove driver password reset OTP state from the session."""
+    for key in (
+        'driver_reset_otp',
+        'driver_reset_email',
+        'driver_reset_id',
+        'driver_reset_otp_created_at',
+        'driver_reset_verified',
+        'otp_reset_email_driver',
+        'otp_resend_at_driver',
+    ):
+        request.session.pop(key, None)
+
+
+@never_cache
+def driver_forgot_password(request):
+    """Accept driver email, generate 6-digit OTP via secrets, and send via console email."""
+    form = DriverForgotPasswordForm(request.POST if request.method == 'POST' else None)
+
+    if request.method == 'POST' and form.is_valid():
+        email = form.cleaned_data['email']
+        driver = Driver.objects.filter(email__iexact=email).first()
+
+        if driver is None:
+            form.add_error('email', 'No registered driver account was found with this email.')
+        else:
+            # Store hashed OTP in DB using secrets.randbelow and save session keys
+            _, otp = PasswordResetOTP.create_otp(email, 'driver')
+            request.session['driver_reset_otp'] = otp
+            request.session['driver_reset_email'] = email
+            request.session['driver_reset_id'] = driver.pk
+            request.session['driver_reset_otp_created_at'] = time.time()
+            request.session['driver_reset_verified'] = False
+            request.session['otp_reset_email_driver'] = email
+            request.session['otp_resend_at_driver'] = time.time()
+
+            _send_otp_email(email, driver.name, otp, 'driver')
+            messages.success(request, f'A 6-digit OTP has been sent to {_mask_email(email)} (check console output).')
+            return redirect('core:driver_verify_otp')
+
+    return render(request, 'core/driver_forgot_password.html', {'form': form})
+
+
+@never_cache
+def driver_verify_otp(request):
+    """Stub view for upcoming driver OTP verification step."""
+    messages.info(request, 'Coming soon.')
+    return redirect('core:driver_forgot_password')
+
+
+@never_cache
+def driver_reset_password(request):
+    """Stub view for upcoming driver password reset step."""
+    messages.info(request, 'Coming soon.')
+    return redirect('core:driver_forgot_password')

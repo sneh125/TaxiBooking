@@ -930,3 +930,28 @@ class DriverLoginForm(forms.Form):
 
     def clean_email(self):
         return self.cleaned_data['email'].strip().lower()
+
+
+class DriverForgotPasswordForm(forms.Form):
+    """Form to request a password reset OTP via driver email."""
+
+    email = forms.EmailField(
+        label='Email Address',
+        max_length=254,
+        error_messages={
+            'required': 'Please enter your registered email address.',
+            'invalid': 'Please enter a valid email address.',
+        },
+        widget=forms.EmailInput(
+            attrs={
+                'id': 'id_driver_forgot_email',
+                'class': 'form-control tb-input',
+                'placeholder': 'Enter your registered driver email',
+                'autocomplete': 'email',
+                'autofocus': True,
+            }
+        ),
+    )
+
+    def clean_email(self):
+        return self.cleaned_data['email'].strip().lower()

@@ -81,8 +81,7 @@
     </div>
 
     <div class="d-flex justify-content-end mb-3">
-        <!-- Placeholder link for future driver forgot-password flow -->
-        <a href="#" class="tb-auth-link small text-muted" title="Coming soon">Forgot Password?</a>
+        <a href="{% url 'core:driver_forgot_password' %}" class="tb-auth-link small">Forgot Password?</a>
     </div>
 
     <button type="submit" class="btn btn-taxi w-100 py-2 d-flex align-items-center justify-content-center gap-2">
