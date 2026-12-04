@@ -24,6 +24,8 @@ from .forms import (
     DriverForm,
     DriverLoginForm,
     DriverRegistrationForm,
+    DriverResetPasswordForm,
+    DriverVerifyOTPForm,
     OTPResetPasswordForm,
     PassengerUserForm,
     UserForgotPasswordForm,
@@ -747,7 +749,12 @@ def otp_password_reset(request, user_type):
     if user_type not in ('admin', 'passenger', 'driver'):
         raise Http404('Invalid account type.')
 
-    fallback_session_key = 'reset_email' if user_type == 'admin' else 'user_reset_email'
+    fallback_map = {
+        'admin': 'reset_email',
+        'passenger': 'user_reset_email',
+        'driver': 'driver_reset_email',
+    }
+    fallback_session_key = fallback_map[user_type]
     email = (
         request.session.get(f'otp_reset_email_{user_type}')
         or request.session.get(fallback_session_key)
@@ -787,13 +794,19 @@ def otp_password_reset(request, user_type):
                         account.set_password(new_password)
                         account.save(update_fields=['password'])
                         _clear_reset_session(request)
-                    else:
-                        # PassengerUser and Driver hash raw passwords inside save()
+                    elif user_type == 'passenger':
+                        # PassengerUser hashes raw passwords inside save()
                         account.password = new_password
                         account.save()
                         _clear_user_reset_session(request)
-                        request.session.pop(f'otp_reset_email_{user_type}', None)
-                        request.session.pop(f'otp_resend_at_{user_type}', None)
+                    else:
+                        # Driver hashes raw passwords inside save()
+                        account.password = new_password
+                        account.save()
+                        _clear_driver_reset_session(request)
+
+                    request.session.pop(f'otp_reset_email_{user_type}', None)
+                    request.session.pop(f'otp_resend_at_{user_type}', None)
 
                     otp_record.is_used = True
                     otp_record.save(update_fields=['is_used'])
@@ -824,7 +837,12 @@ def otp_resend(request, user_type):
     if user_type not in ('admin', 'passenger', 'driver'):
         raise Http404('Invalid account type.')
 
-    fallback_session_key = 'reset_email' if user_type == 'admin' else 'user_reset_email'
+    fallback_map = {
+        'admin': 'reset_email',
+        'passenger': 'user_reset_email',
+        'driver': 'driver_reset_email',
+    }
+    fallback_session_key = fallback_map[user_type]
     email = (
         request.session.get(f'otp_reset_email_{user_type}')
         or request.session.get(fallback_session_key)
@@ -850,6 +868,9 @@ def otp_resend(request, user_type):
     elif user_type == 'passenger' and request.session.get('user_reset_email'):
         request.session['user_reset_otp'] = new_otp
         request.session['user_reset_otp_created_at'] = time.time()
+    elif user_type == 'driver' and request.session.get('driver_reset_email'):
+        request.session['driver_reset_otp'] = new_otp
+        request.session['driver_reset_otp_created_at'] = time.time()
 
     _send_otp_email(email, display_name, new_otp, user_type)
     messages.success(request, f'A new 6-digit OTP has been sent to {_mask_email(email)} (check console output).')
@@ -992,13 +1013,94 @@ def driver_forgot_password(request):
 
 @never_cache
 def driver_verify_otp(request):
-    """Stub view for upcoming driver OTP verification step."""
-    messages.info(request, 'Coming soon.')
-    return redirect('core:driver_forgot_password')
+    """Verify the 6-digit OTP stored in the driver reset session."""
+    session_otp = request.session.get('driver_reset_otp')
+    reset_driver_id = request.session.get('driver_reset_id')
+    created_at = request.session.get('driver_reset_otp_created_at')
+    reset_email = request.session.get('driver_reset_email', '')
+
+    if not session_otp or not reset_driver_id or not created_at:
+        messages.error(request, 'Please request a password reset OTP first.')
+        return redirect('core:driver_forgot_password')
+
+    if time.time() - float(created_at) > OTP_EXPIRY_SECONDS:
+        _clear_driver_reset_session(request)
+        messages.error(request, 'Your OTP has expired. Please request a new one.')
+        return redirect('core:driver_forgot_password')
+
+    form = DriverVerifyOTPForm(request.POST if request.method == 'POST' else None)
+
+    latest_otp = PasswordResetOTP.objects.filter(
+        email__iexact=reset_email, user_type='driver'
+    ).order_by('-created_at').first()
+
+    if request.method == 'POST' and form.is_valid():
+        entered_otp = form.cleaned_data['otp']
+        if latest_otp is not None:
+            is_valid_otp, error_message = latest_otp.verify_otp(entered_otp)
+            if not is_valid_otp:
+                form.add_error('otp', error_message)
+            else:
+                request.session['driver_reset_verified'] = True
+                messages.success(request, 'OTP verified. You can now set a new password.')
+                return redirect('core:driver_reset_password')
+        elif entered_otp != session_otp:
+            form.add_error('otp', 'Invalid OTP. Please check the console email and try again.')
+        else:
+            request.session['driver_reset_verified'] = True
+            messages.success(request, 'OTP verified. You can now set a new password.')
+            return redirect('core:driver_reset_password')
+
+    if latest_otp is not None:
+        expires_in = latest_otp.remaining_seconds() if not latest_otp.is_used else 0
+    else:
+        expires_in = max(0, int(OTP_EXPIRY_SECONDS - (time.time() - float(created_at))))
+
+    return render(
+        request,
+        'core/driver_verify_otp.html',
+        {
+            'form': form,
+            'reset_email': reset_email,
+            'masked_email': _mask_email(reset_email),
+            'expires_in_seconds': expires_in,
+            'resend_cooldown': _get_resend_cooldown(request, 'driver'),
+            'user_type': 'driver',
+        },
+    )
 
 
 @never_cache
 def driver_reset_password(request):
-    """Stub view for upcoming driver password reset step."""
-    messages.info(request, 'Coming soon.')
-    return redirect('core:driver_forgot_password')
+    """Allow setting a new driver password after OTP verification."""
+    reset_verified = request.session.get('driver_reset_verified')
+    reset_driver_id = request.session.get('driver_reset_id')
+
+    if not reset_verified or not reset_driver_id:
+        messages.error(request, 'Please verify your OTP before resetting your password.')
+        return redirect('core:driver_forgot_password')
+
+    driver = Driver.objects.filter(pk=reset_driver_id).first()
+    if driver is None:
+        _clear_driver_reset_session(request)
+        messages.error(request, 'Driver account not found. Please start again.')
+        return redirect('core:driver_forgot_password')
+
+    form = DriverResetPasswordForm(request.POST if request.method == 'POST' else None)
+
+    if request.method == 'POST' and form.is_valid():
+        with transaction.atomic():
+            # Driver.save() hashes the raw password automatically
+            driver.password = form.cleaned_data['new_password']
+            driver.save()
+            PasswordResetOTP.objects.filter(
+                email__iexact=driver.email,
+                user_type='driver',
+                is_used=False,
+            ).update(is_used=True)
+            _clear_driver_reset_session(request)
+
+        messages.success(request, 'Password reset successful. Please sign in with your new password.')
+        return redirect('core:driver_login')
+
+    return render(request, 'core/driver_reset_password.html', {'form': form})

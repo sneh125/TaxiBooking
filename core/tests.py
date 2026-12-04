@@ -1078,3 +1078,149 @@ class DriverDashboardLogoutAndForgotPasswordTests(TestCase):
         self.assertIsNotNone(self.client.session.get('driver_reset_otp_created_at'))
         self.assertFalse(self.client.session.get('driver_reset_verified'))
         self.assertIn(otp, mail.outbox[0].body)
+
+    def test_full_driver_otp_verification_and_password_reset_flow(self):
+        self.client.post(self.forgot_url, {'email': 'suresh@example.com'})
+        otp = self.client.session.get('driver_reset_otp')
+        self.assertIsNotNone(otp)
+
+        # Wrong OTP rejected
+        bad_otp_res = self.client.post(
+            self.verify_url,
+            {'otp': '000000' if otp != '000000' else '111111'},
+        )
+        self.assertEqual(bad_otp_res.status_code, 200)
+        self.assertContains(bad_otp_res, 'Invalid OTP')
+
+        # Valid OTP redirects to new password form
+        reset_url = reverse('core:driver_reset_password')
+        good_otp_res = self.client.post(self.verify_url, {'otp': otp}, follow=True)
+        self.assertRedirects(good_otp_res, reset_url)
+        self.assertTemplateUsed(good_otp_res, 'core/driver_reset_password.html')
+
+        # Password mismatch rejected
+        mismatch_res = self.client.post(
+            reset_url,
+            {'new_password': 'NewDriverPass456!', 'confirm_password': 'OtherDriverPass456!'},
+        )
+        self.assertEqual(mismatch_res.status_code, 200)
+        self.assertContains(mismatch_res, 'Passwords do not match.')
+
+        # Valid password reset saves hashed password, marks OTP used, clears session, redirects to login
+        reset_res = self.client.post(
+            reset_url,
+            {'new_password': 'NewDriverPass456!', 'confirm_password': 'NewDriverPass456!'},
+            follow=True,
+        )
+        self.assertRedirects(reset_res, self.login_url)
+        self.assertContains(reset_res, 'Password reset successful.')
+        self.assertIsNone(self.client.session.get('driver_reset_otp'))
+
+        otp_obj = PasswordResetOTP.objects.filter(
+            email='suresh@example.com', user_type='driver'
+        ).first()
+        self.assertTrue(otp_obj.is_used)
+
+        # Login with new password succeeds
+        login_res = self.client.post(
+            self.login_url,
+            {'email': 'suresh@example.com', 'password': 'NewDriverPass456!'},
+            follow=True,
+        )
+        self.assertRedirects(login_res, self.dashboard_url)
+
+    def test_driver_reset_password_without_verified_otp_and_expired_otp_rejected(self):
+        reset_url = reverse('core:driver_reset_password')
+        unverified_res = self.client.get(reset_url)
+        self.assertRedirects(unverified_res, self.forgot_url)
+
+        import time
+        self.client.post(self.forgot_url, {'email': 'suresh@example.com'})
+        session = self.client.session
+        session['driver_reset_otp_created_at'] = time.time() - 700
+        session.save()
+
+        expired_res = self.client.get(self.verify_url, follow=True)
+        self.assertRedirects(expired_res, self.forgot_url)
+        self.assertContains(expired_res, 'Your OTP has expired.')
+
+    def test_driver_otp_lockout_after_max_attempts_blocks_even_correct_otp(self):
+        self.client.post(self.forgot_url, {'email': 'suresh@example.com'})
+        otp = self.client.session.get('driver_reset_otp')
+        self.assertIsNotNone(otp)
+        wrong_otp = '000000' if otp != '000000' else '111111'
+
+        for attempt in range(5):
+            res = self.client.post(self.verify_url, {'otp': wrong_otp})
+            self.assertEqual(res.status_code, 200)
+            if attempt == 4:
+                self.assertContains(res, 'Too many attempts.')
+
+        otp_obj = PasswordResetOTP.objects.filter(
+            email='suresh@example.com', user_type='driver'
+        ).order_by('-created_at').first()
+        self.assertTrue(otp_obj.is_used)
+        self.assertEqual(otp_obj.attempts, 5)
+
+        # Even submitting the previously valid OTP must now remain blocked
+        locked_res = self.client.post(self.verify_url, {'otp': otp})
+        self.assertEqual(locked_res.status_code, 200)
+        self.assertContains(locked_res, 'OTP already used.')
+
+    def test_driver_reset_password_rejects_weak_password_and_resend_works(self):
+        import re
+
+        self.client.post(self.forgot_url, {'email': 'suresh@example.com'})
+        old_otp = self.client.session.get('driver_reset_otp')
+        old_otp_obj = PasswordResetOTP.objects.filter(
+            email='suresh@example.com', user_type='driver'
+        ).order_by('-created_at').first()
+
+        # Resend a fresh OTP for driver
+        resend_res = self.client.post(
+            reverse('core:otp_resend', args=['driver']),
+            {'next': self.verify_url},
+            follow=True,
+        )
+        self.assertRedirects(resend_res, self.verify_url)
+        self.assertEqual(len(mail.outbox), 2)
+
+        old_otp_obj.refresh_from_db()
+        self.assertTrue(old_otp_obj.is_used)
+
+        match = re.search(r'\b(\d{6})\b', mail.outbox[1].body)
+        self.assertIsNotNone(match)
+        new_otp = match.group(1)
+
+        # Old OTP must be rejected on verify
+        if old_otp != new_otp:
+            stale_res = self.client.post(self.verify_url, {'otp': old_otp})
+            self.assertEqual(stale_res.status_code, 200)
+
+        # Verify fresh OTP
+        reset_url = reverse('core:driver_reset_password')
+        verify_res = self.client.post(self.verify_url, {'otp': new_otp}, follow=True)
+        self.assertRedirects(verify_res, reset_url)
+
+        # Weak password must be rejected
+        weak_res = self.client.post(
+            reset_url,
+            {'new_password': '12345678', 'confirm_password': '12345678'},
+        )
+        self.assertEqual(weak_res.status_code, 200)
+
+        # Valid strong password succeeds and clears driver reset session
+        valid_res = self.client.post(
+            reset_url,
+            {'new_password': 'ResentDriverPass789!', 'confirm_password': 'ResentDriverPass789!'},
+            follow=True,
+        )
+        self.assertRedirects(valid_res, self.login_url)
+        self.assertIsNone(self.client.session.get('driver_reset_otp'))
+
+        login_res = self.client.post(
+            self.login_url,
+            {'email': 'suresh@example.com', 'password': 'ResentDriverPass789!'},
+            follow=True,
+        )
+        self.assertRedirects(login_res, self.dashboard_url)
